@@ -1,8 +1,9 @@
 """Sliding 15-puzzle: exact minimum moves for every board in the input file.
 
 Method: A* search (bucket priority queue ordered by f, then larger g) with
-an admissible heuristic that is the maximum of two additive pattern-database
-bounds.  Each bound partitions the 15 tiles into three groups of five
+an admissible heuristic that is the maximum of three additive pattern-database
+bounds (the third reuses the first partition's tables on the transposed
+board, a symmetry that fixes the blank's goal corner).  Each bound partitions the 15 tiles into three groups of five
 ([1..5],[6..10],[11..15] and [1,2,5,6,9],[3,4,7,8,12],[10,11,13,14,15]);
 for each group a precomputed table gives, for the positions of its five
 tiles plus the blank, the fewest moves of those tiles that bring them home.
@@ -35,16 +36,23 @@ for _p in range(16):
 
 GROUPS_D = ((1, 2, 3, 4, 5), (6, 7, 8, 9, 10), (11, 12, 13, 14, 15))
 GROUPS_A = ((1, 2, 5, 6, 9), (3, 4, 7, 8, 12), (10, 11, 13, 14, 15))
+# Transpose-symmetry partition: reuses the D tables on transposed positions.
+GROUPS_T = ((1, 5, 9, 13, 2), (6, 10, 14, 3, 7), (11, 15, 4, 8, 12))
+TRANSPOSE = tuple((p % 4) * 4 + p // 4 for p in range(16))
 
 # Tile -> (group in D, index in D group, group in A, index in A group).
-TG = [(0, 0, 0, 0)] * 16
+TG = [(0, 0, 0, 0, 0, 0)] * 16
 for _gi, _g in enumerate(GROUPS_D):
     for _i, _t in enumerate(_g):
-        TG[_t] = [_gi, _i, 0, 0]
+        TG[_t] = [_gi, _i, 0, 0, 0, 0]
 for _gi, _g in enumerate(GROUPS_A):
     for _i, _t in enumerate(_g):
         TG[_t][2] = _gi
         TG[_t][3] = _i
+for _gi, _g in enumerate(GROUPS_T):
+    for _i, _t in enumerate(_g):
+        TG[_t][4] = _gi
+        TG[_t][5] = _i
 TG = [tuple(_x) for _x in TG]
 
 # MD[t][p] = Manhattan distance of tile t sitting at cell p.
@@ -137,6 +145,21 @@ def solve(board):
         key = pk & 65535
         q = (pk >> 16) & 15
         AsA |= (CH_R[key] + (q - (CH_M[key] & ((1 << q) - 1)).bit_count()) * 11) << (23 * gi)
+    pkT = 0
+    masksT = 0
+    AsT = 0
+    for gi, g in enumerate(GROUPS_T):
+        pk = 0
+        m = 0
+        for i, t in enumerate(g):
+            tp = TRANSPOSE[pos[t]]
+            pk |= tp << (4 * i)
+            m |= 1 << tp
+        pkT |= pk << (20 * gi)
+        masksT |= m << (16 * gi)
+        key = pk & 65535
+        q = (pk >> 16) & 15
+        AsT |= (CH_R[key] + (q - (CH_M[key] & ((1 << q) - 1)).bit_count()) * 11) << (23 * gi)
     code = 0
     for i, t in enumerate(board):
         code |= t << (4 * i)
@@ -149,7 +172,12 @@ def solve(board):
     ra = (TA0[(AsA & 8388607) + blank - ((masksA & 65535) & m).bit_count()]
           + TA1[((AsA >> 23) & 8388607) + blank - (((masksA >> 16) & 65535) & m).bit_count()]
           + TA2[((AsA >> 46) & 8388607) + blank - (((masksA >> 32) & 65535) & m).bit_count()])
-    h = manh + (rd if rd > ra else ra)
+    tb = TRANSPOSE[blank]
+    m = (1 << tb) - 1
+    rt = (TD0[(AsT & 8388607) + tb - ((masksT & 65535) & m).bit_count()]
+          + TD1[((AsT >> 23) & 8388607) + tb - (((masksT >> 16) & 65535) & m).bit_count()]
+          + TD2[((AsT >> 46) & 8388607) + tb - (((masksT >> 32) & 65535) & m).bit_count()])
+    h = manh + max(rd, ra, rt)
     if h == 0:
         return 0
     # Node storage in parallel lists; buckets keyed by f * 64 - g give
@@ -164,6 +192,9 @@ def solve(board):
     aAs = [AsA]
     manhs = [manh]
     gs = [0]
+    pkTs = [pkT]
+    mTs = [masksT]
+    aTs = [AsT]
     buckets = [[] for _ in range(8192)]
     cur = h * 64
     buckets[cur].append(0)
@@ -174,6 +205,21 @@ def solve(board):
     tg = TG
     md = MD
     nei = NEI
+    td0, td1, td2, ta0, ta1, ta2 = TD0, TD1, TD2, TA0, TA1, TA2
+    codes_a = codes.append
+    blanks_a = blanks.append
+    ps_a = Ps.append
+    pkas_a = pkAs.append
+    mds_a = mDs.append
+    mas_a = mAs.append
+    ads_a = aDs.append
+    aas_a = aAs.append
+    manhs_a = manhs.append
+    gs_a = gs.append
+    pkts_a = pkTs.append
+    mts_a = mTs.append
+    ats_a = aTs.append
+    transp = TRANSPOSE
 
     while True:
         while not buckets[cur]:
@@ -194,6 +240,9 @@ def solve(board):
         AsD = aDs[nid]
         AsA = aAs[nid]
         manh = manhs[nid]
+        pkT = pkTs[nid]
+        masksT = mTs[nid]
+        AsT = aTs[nid]
         for nb in nei[blank]:
             t = (code >> (4 * nb)) & 15
             ncode = code + (t << (4 * blank)) - (t << (4 * nb))
@@ -202,7 +251,7 @@ def solve(board):
             delta = blank - nb
             nP = P + (delta << (4 * (t - 1)))
             nmanh = manh + md[t][blank] - md[t][nb]
-            gi, ti, gj, tj = tg[t]
+            gi, ti, gj, tj, gk, tk = tg[t]
             # Partition D group containing t: recompute its index base.
             pk = (nP >> (20 * gi)) & 1048575
             key = pk & 65535
@@ -220,25 +269,42 @@ def solve(board):
             nAsA = AsA + ((na - ((AsA >> (23 * gj)) & 8388607)) << (23 * gj))
             nm = ((masksA >> (16 * gj)) & 65535) ^ ((1 << nb) | (1 << blank))
             nmasksA = masksA + ((nm - ((masksA >> (16 * gj)) & 65535)) << (16 * gj))
+            tb = transp[blank]
+            tnb = transp[nb]
+            npkT = pkT + ((tb - tnb) << (20 * gk + 4 * tk))
+            pk = (npkT >> (20 * gk)) & 1048575
+            key = pk & 65535
+            q = (pk >> 16) & 15
+            na = chr_[key] + (q - (chm[key] & ((1 << q) - 1)).bit_count()) * 11
+            nAsT = AsT + ((na - ((AsT >> (23 * gk)) & 8388607)) << (23 * gk))
+            nm = ((masksT >> (16 * gk)) & 65535) ^ ((1 << tnb) | (1 << tb))
+            nmasksT = masksT + ((nm - ((masksT >> (16 * gk)) & 65535)) << (16 * gk))
             m = (1 << nb) - 1
-            rd = (TD0[(nAsD & 8388607) + nb - ((nmasksD & 65535) & m).bit_count()]
-                  + TD1[((nAsD >> 23) & 8388607) + nb - (((nmasksD >> 16) & 65535) & m).bit_count()]
-                  + TD2[((nAsD >> 46) & 8388607) + nb - (((nmasksD >> 32) & 65535) & m).bit_count()])
-            ra = (TA0[(nAsA & 8388607) + nb - ((nmasksA & 65535) & m).bit_count()]
-                  + TA1[((nAsA >> 23) & 8388607) + nb - (((nmasksA >> 16) & 65535) & m).bit_count()]
-                  + TA2[((nAsA >> 46) & 8388607) + nb - (((nmasksA >> 32) & 65535) & m).bit_count()])
-            nh = nmanh + (rd if rd > ra else ra)
+            rd = (td0[(nAsD & 8388607) + nb - ((nmasksD & 65535) & m).bit_count()]
+                  + td1[((nAsD >> 23) & 8388607) + nb - (((nmasksD >> 16) & 65535) & m).bit_count()]
+                  + td2[((nAsD >> 46) & 8388607) + nb - (((nmasksD >> 32) & 65535) & m).bit_count()])
+            ra = (ta0[(nAsA & 8388607) + nb - ((nmasksA & 65535) & m).bit_count()]
+                  + ta1[((nAsA >> 23) & 8388607) + nb - (((nmasksA >> 16) & 65535) & m).bit_count()]
+                  + ta2[((nAsA >> 46) & 8388607) + nb - (((nmasksA >> 32) & 65535) & m).bit_count()])
+            m = (1 << tnb) - 1
+            rt = (td0[(nAsT & 8388607) + tnb - ((nmasksT & 65535) & m).bit_count()]
+                  + td1[((nAsT >> 23) & 8388607) + tnb - (((nmasksT >> 16) & 65535) & m).bit_count()]
+                  + td2[((nAsT >> 46) & 8388607) + tnb - (((nmasksT >> 32) & 65535) & m).bit_count()])
+            nh = nmanh + max(rd, ra, rt)
             best[ncode] = ng
-            codes.append(ncode)
-            blanks.append(nb)
-            Ps.append(nP)
-            pkAs.append(npkA)
-            mDs.append(nmasksD)
-            mAs.append(nmasksA)
-            aDs.append(nAsD)
-            aAs.append(nAsA)
-            manhs.append(nmanh)
-            gs.append(ng)
+            codes_a(ncode)
+            blanks_a(nb)
+            ps_a(nP)
+            pkas_a(npkA)
+            mds_a(nmasksD)
+            mas_a(nmasksA)
+            ads_a(nAsD)
+            aas_a(nAsA)
+            manhs_a(nmanh)
+            gs_a(ng)
+            pkts_a(npkT)
+            mts_a(nmasksT)
+            ats_a(nAsT)
             key = (ng + nh) * 64 - ng
             buckets[key].append(len(codes) - 1)
             if key < cur:
